@@ -1,0 +1,677 @@
+from __future__ import annotations
+
+# =============================================================================
+# 1) IMPORTS
+#    These bring in the Python libraries we need for:
+#    - file handling (os, glob, Path, json)
+#    - maths + arrays (math, numpy)
+#    - tables (pandas)
+#    - plotting (matplotlib)
+#    - reading KML files (ElementTree)
+#    - working with lines/points on maps (shapely)
+#    - converting between coordinate systems (pyproj)
+#    - reading flood depth raster TIFF files (rasterio)
+# =============================================================================
+import os, glob, math, json
+from typing import List, Tuple, Dict, Optional
+import difflib
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from xml.etree import ElementTree as ET
+from shapely.geometry import LineString, Point
+from shapely.ops import substring as _substring
+from pyproj import Transformer, CRS
+import rasterio
+
+
+# =============================================================================
+# 2) USER SETTINGS / FILE LOCATIONS
+#    Edit these paths to point to:
+#    - your KML folder (rail lines + stations)
+#    - your TIFF folder (flood depth rasters by return period)
+# =============================================================================
+KML_DIR  = r"C:\Users\aw432\OneDrive\Documents\Finaly year of uni\Dissertation\Maps"
+TIFF_DIR = r"C:\Users\aw432\OneDrive\Documents\Finaly year of uni\Dissertation\Research\Flood Maps\Flood Maps of Tropical Cyclones\hzd-mdg-fl-fpf"
+
+# If you run this on a different machine where those paths don't exist,
+# this is an alternative location to look for KML files (e.g., /mnt/data in testing).
+FALLBACK_KML_DIR = "/mnt/data"
+
+# Flood rasters organised by return period (RP).
+# Each TIFF is expected to contain flood depths.
+TIFF_FILES: Dict[int, str] = {
+    25:   os.path.join(TIFF_DIR,  "hzd-mdg-fl-fpf-rp25.tif"),
+    50:   os.path.join(TIFF_DIR,  "hzd-mdg-fl-fpf-rp50.tif"),
+    100:  os.path.join(TIFF_DIR,  "hzd-mdg-fl-fpf-rp100.tif"),
+    250:  os.path.join(TIFF_DIR,  "hzd-mdg-fl-fpf-rp250.tif"),
+    500:  os.path.join(TIFF_DIR,  "hzd-mdg-fl-fpf-rp500.tif"),
+    1000: os.path.join(TIFF_DIR,  "hzd-mdg-fl-fpf-rp1000.tif"),
+}
+RETURN_PERIODS = [25, 50, 100, 250, 500, 1000]
+
+# When we “densify” a rail segment, we sample points every N metres along it.
+DEFAULT_SPACING_M = 5000
+MIN_SPACING_M     = 500
+
+# If flood depth >= this height, we assume the railway fails at that return period.
+RAIL_HEIGHT_CM = 13.0
+
+# This is the KML file containing the station point locations.
+STATIONS_KML_BASENAME = "Station list.kml"
+
+# UTM zone used for Madagascar corridor (gives distances in metres).
+UTM_EPSG = 32739
+
+# If a station snaps too far away from the rail line, that indicates a mismatch.
+MAX_SNAP_DISTANCE_M = 500
+
+# Where to save plots.
+PLOTS_DIR = Path("weibull_plots")
+
+
+# =============================================================================
+# 3) PATH DEFINITIONS
+#    These define which rail lines to process and the station order along them.
+#    The code will build rail "segments" between each pair of consecutive stations.
+# =============================================================================
+PATH_DEFS = [
+    {
+        "path_id": "TCE_Toamasina_to_Moramanga",
+        "kml":     "TCE, Toamasina to Moramanga.kml",
+        "stations": [
+            "Toamasina","Lemaitso","Brickaville","Anivorano Est","Razanaka",
+            "Fanasana","Lohariandava","Andekaleka","Ambatovola","Fanovana",
+            "Andasibe","Ampasimpotsy","Moramanga"
+        ],
+    },
+    {
+        "path_id": "TCE_Moramanga_to_Antananarivo",
+        "kml":     "TCE, Moramanga to Antananarivo.kml",
+        "stations": [
+            "Moramanga","Antsirinala","Mangoro","Anjiro","Ambatolaona",
+            "Manjakandriana","Anjeva","Ambohimanambola","Amoronakona","Mandroseza","Antananarivo"
+        ],
+    },
+]
+
+
+# =============================================================================
+# 4) SMALL UTILITY FUNCTIONS
+#    Simple helper functions used throughout the script.
+# =============================================================================
+def _slug(s: str) -> str:
+    """Make a safe filename from a segment name (remove illegal filename characters)."""
+    bad = '<>:"/\\|?*'
+    for ch in bad:
+        s = s.replace(ch, "_")
+    return "_".join(s.split())
+
+
+# =============================================================================
+# 5) KML READING FUNCTIONS
+#    These read geometry out of KML files:
+#    - rail line KMLs contain LineStrings
+#    - station KML contains named Point locations
+# =============================================================================
+def _open_kml_root(kml_path: str):
+    """Open a KML file and return its XML root + the KML namespace dict."""
+    ns = {"kml": "http://www.opengis.net/kml/2.2"}
+    tree = ET.parse(kml_path)
+    root = tree.getroot()
+    return root, ns
+
+def read_linestrings_from_kml(kml_path: str) -> List[LineString]:
+    """Extract all LineString geometries from a KML file."""
+    root, ns = _open_kml_root(kml_path)
+    lines: List[LineString] = []
+    for pm in root.findall(".//kml:Placemark", ns):
+        coords_el = pm.find(".//kml:LineString/kml:coordinates", ns)
+        if coords_el is None or not coords_el.text:
+            continue
+        pts: List[Tuple[float, float]] = []
+        for row in coords_el.text.strip().split():
+            parts = row.split(",")
+            if len(parts) >= 2:
+                lon, lat = float(parts[0]), float(parts[1])
+                pts.append((lon, lat))
+        if len(pts) >= 2:
+            lines.append(LineString(pts))
+    return lines
+
+def read_named_points_from_kml(kml_path: str) -> List[Tuple[str, float, float]]:
+    """Extract named Point station locations from a KML file."""
+    root, ns = _open_kml_root(kml_path)
+    out: List[Tuple[str, float, float]] = []
+    for pm in root.findall(".//kml:Placemark", ns):
+        name_el = pm.find("./kml:name", ns)
+        name = (name_el.text.strip() if (name_el is not None and name_el.text) else None)
+        pt_el = pm.find(".//kml:Point", ns)
+        if pt_el is None:
+            continue
+        coords_el = pt_el.find("kml:coordinates", ns)
+        if coords_el is None or not coords_el.text:
+            continue
+        lonlat = coords_el.text.strip().split()[0].split(",")
+        if len(lonlat) < 2:
+            continue
+        lon, lat = float(lonlat[0]), float(lonlat[1])
+        out.append((name or f"Station_{len(out)+1}", lat, lon))
+    return out
+
+
+# =============================================================================
+# 6) GEOMETRY / COORDINATE FUNCTIONS
+#    These help with:
+#    - converting a line to UTM so distances are in metres
+#    - adding extra points along a line (densifying) so sampling is smoother
+#    - cutting a line between two stations (sub-segment)
+# =============================================================================
+def reproject_line_to_utm(ls_lonlat: LineString, utm_epsg: int = UTM_EPSG) -> LineString:
+    """Convert a WGS84 (lon/lat) line into UTM coordinates (metres)."""
+    wgs84 = CRS.from_epsg(4326)
+    utm = CRS.from_epsg(utm_epsg)
+    to_utm = Transformer.from_crs(wgs84, utm, always_xy=True)
+    xy = [to_utm.transform(x, y) for (x, y) in ls_lonlat.coords]
+    return LineString(xy)
+
+def densify_linestring_wgs84(
+    ls_lonlat: LineString,
+    spacing_m: float,
+    utm_epsg: Optional[int] = None
+) -> List[Tuple[float, float]]:
+    """
+    Create extra points along a line at ~regular spacing (in metres).
+    Returns a list of (lat, lon) points that can be sampled against raster TIFFs.
+    """
+    if utm_epsg is None:
+        utm_epsg = UTM_EPSG
+    wgs84 = CRS.from_epsg(4326)
+    utm = CRS.from_epsg(utm_epsg)
+    to_utm = Transformer.from_crs(wgs84, utm, always_xy=True)
+    to_wgs = Transformer.from_crs(utm, wgs84, always_xy=True)
+
+    xy = [to_utm.transform(x, y) for (x, y) in ls_lonlat.coords]
+    ls_m = LineString(xy)
+    L = ls_m.length
+    if L <= 0:
+        lon, lat = ls_lonlat.coords[0]
+        return [(lat, lon)]
+
+    spacing_m = float(max(MIN_SPACING_M, min(DEFAULT_SPACING_M, spacing_m)))
+    dists = np.arange(0.0, L + spacing_m, spacing_m)
+    pts_m = [ls_m.interpolate(float(d)) for d in dists]
+    if dists[-1] < L:
+        pts_m.append(ls_m.interpolate(L))
+
+    pts_lonlat = [to_wgs.transform(p.x, p.y) for p in pts_m]  # (lon, lat)
+    return [(lat, lon) for (lon, lat) in pts_lonlat]
+
+def substring_line(L: LineString, start_m: float, end_m: float) -> LineString:
+    """
+    Cut out a piece of a LineString between two distances (in metres along the line).
+    Uses shapely's substring, with a manual fallback if substring fails.
+    """
+    try:
+        return _substring(L, start_m, end_m, normalized=False)
+    except Exception:
+        a, b = (start_m, end_m) if start_m <= end_m else (end_m, start_m)
+        coords = list(L.coords)
+        cum = 0.0
+        out = []
+
+        def lerp(p, q, t):
+            return (p[0] + t*(q[0]-p[0]), p[1] + t*(q[1]-p[1]))
+
+        for i in range(len(coords)-1):
+            p, q = coords[i], coords[i+1]
+            seg_len = LineString([p, q]).length
+            seg_start, seg_end = cum, cum + seg_len
+            if seg_end < a:
+                cum += seg_len
+                continue
+            if seg_start > b:
+                break
+
+            sp = p
+            if a > seg_start:
+                t = (a - seg_start)/seg_len
+                sp = lerp(p, q, t)
+
+            ep = q
+            if b < seg_end:
+                t = (b - seg_start)/seg_len
+                ep = lerp(p, q, t)
+
+            if not out:
+                out.append(sp)
+            if out and out[-1] != sp:
+                out.append(sp)
+            out.append(ep)
+            cum += seg_len
+
+        if len(out) < 2:
+            return LineString([coords[0], coords[0]])
+        return LineString(out)
+
+
+# =============================================================================
+# 7) STATION NAME MATCHING + "SNAPPING" TO THE RAIL LINE
+#    Stations are points. Rail line is a LineString.
+#    We:
+#    - find the station coordinates by name
+#    - "snap" the station to the nearest point on the rail line
+#    - record how far along the line that snapped point is (distance s_m)
+# =============================================================================
+def norm_name(s: str) -> str:
+    """Standardise station names so small differences in punctuation/case don't break matching."""
+    return "".join(ch for ch in s.casefold() if ch.isalnum())
+
+def build_station_lookup(stations_kml_path: str) -> Dict[str, Tuple[float, float]]:
+    """Load station KML once and store {normalised_name: (lat, lon)} for fast lookup."""
+    items = read_named_points_from_kml(stations_kml_path)
+    by_norm: Dict[str, Tuple[float, float]] = {}
+    for name, lat, lon in items:
+        by_norm[norm_name(name)] = (lat, lon)
+    return by_norm
+
+def find_station_latlon(name: str, by_norm: Dict[str, Tuple[float, float]]) -> Tuple[str, Tuple[float, float]]:
+    """
+    Find a station by name (with fuzzy matching fallback).
+    Returns the (possibly matched) name + (lat, lon).
+    """
+    key = norm_name(name)
+    if key in by_norm:
+        return name, by_norm[key]
+
+    candidates = list(by_norm.keys())
+    best = difflib.get_close_matches(key, candidates, n=1, cutoff=0.6)
+    if best:
+        chosen = best[0]
+        return name + f" (matched:{chosen})", by_norm[chosen]
+
+    raise KeyError(f"Station '{name}' not found in stations KML.")
+
+def snap_to_path(lat: float, lon: float, path_ll: LineString, utm_epsg: int = UTM_EPSG) -> Dict:
+    """
+    Snap a station point onto the nearest location on the rail line.
+    Returns:
+    - s_m: distance along line (metres) to snapped point
+    - offset_m: how far station was from the line (metres)
+    - snapped coordinates (both lon/lat and UTM)
+    """
+    wgs84 = CRS.from_epsg(4326)
+    utm = CRS.from_epsg(utm_epsg)
+    to_utm = Transformer.from_crs(wgs84, utm, always_xy=True)
+    to_wgs = Transformer.from_crs(utm, wgs84, always_xy=True)
+
+    Lutm = reproject_line_to_utm(path_ll, utm_epsg)
+
+    px, py = to_utm.transform(lon, lat)
+    pt = Point(px, py)
+
+    s = Lutm.project(pt)
+    snapped = Lutm.interpolate(s)
+    offset = pt.distance(snapped)
+
+    slon, slat = to_wgs.transform(snapped.x, snapped.y)
+    return {
+        "s_m": float(s),
+        "offset_m": float(offset),
+        "snapped_ll": (slat, slon),
+        "snapped_xy": (snapped.x, snapped.y),
+        "Lutm": Lutm
+    }
+
+
+# =============================================================================
+# 8) RASTER (TIFF) SAMPLING
+#    The flood maps are rasters. We sample flood depth at a set of (lat,lon) points.
+#    For each segment + return period, we take the maximum sampled flood depth.
+# =============================================================================
+def sample_raster_value(ds: rasterio.DatasetReader, lat: float, lon: float) -> Optional[float]:
+    """Sample the raster at a single point and return the value (or None if invalid/masked)."""
+    if ds.crs is not None and ds.crs.to_epsg() != 4326:
+        to_ds = Transformer.from_crs(CRS.from_epsg(4326), ds.crs, always_xy=True)
+        x, y = to_ds.transform(lon, lat)
+    else:
+        x, y = lon, lat
+
+    try:
+        row, col = ds.index(x, y)
+        band1 = ds.read(1, masked=True)
+        if 0 <= row < band1.shape[0] and 0 <= col < band1.shape[1]:
+            val = band1[row, col]
+            if np.ma.is_masked(val):
+                return None
+            return float(val)
+        return None
+    except Exception:
+        return None
+
+def max_depth_along_points_for_tiff(tiff_path: str, latlon_points: List[Tuple[float, float]]) -> Optional[float]:
+    """For one TIFF (one return period), get the maximum flood depth across many points."""
+    if not os.path.isfile(tiff_path):
+        raise FileNotFoundError(f"Missing TIFF: {tiff_path}")
+
+    max_val: Optional[float] = None
+    with rasterio.open(tiff_path) as ds:
+        for (lat, lon) in latlon_points:
+            v = sample_raster_value(ds, lat, lon)
+            if v is None:
+                continue
+            max_val = v if max_val is None else max(max_val, v)
+    return max_val
+
+
+# =============================================================================
+# 9) WEIBULL FITTING + PLOTTING
+#    Using return-period points we build an "empirical" non-exceedance curve,
+#    then fit a Weibull CDF through those points and save a plot for each segment.
+# =============================================================================
+def _fit_weibull_from_points(depths_cm: List[float], nonexceed_F: List[float]):
+    """
+    Fit Weibull CDF F(x)=1-exp(-(x/lambda)^k) from (depth, F) pairs using:
+    log(-log(1-F)) = k*log(x) - k*log(lambda)
+
+    Returns (k, lambda, r2) if possible, else (None, None, None).
+    """
+    x = np.asarray(depths_cm, dtype=float)
+    F = np.asarray(nonexceed_F, dtype=float)
+
+    mask = np.isfinite(x) & np.isfinite(F) & (x > 0) & (F > 0) & (F < 1)
+    x = x[mask]
+    F = F[mask]
+    if x.size < 2:
+        return None, None, None
+
+    y = np.log(-np.log(1.0 - F))
+    X = np.log(x)
+    A = np.vstack([X, np.ones_like(X)]).T
+    a, b = np.linalg.lstsq(A, y, rcond=None)[0]
+
+    k = float(a)
+    lam = float(np.exp(-b / a)) if a != 0 else None
+
+    yhat = a*X + b
+    ss_res = float(np.sum((y - yhat)**2))
+    ss_tot = float(np.sum((y - np.mean(y))**2))
+    r2 = 1.0 - ss_res/ss_tot if ss_tot > 0 else None
+    return k, lam, r2
+
+def _weibull_nonexceed(x_cm: float, k: float, lam: float) -> float:
+    """Return Weibull non-exceedance probability F(depth ≤ x)."""
+    if k is None or lam is None or lam <= 0 or x_cm < 0:
+        return np.nan
+    return 1.0 - np.exp(- (x_cm/lam)**k)
+
+def _plot_weibull_for_segment(
+    seg_name: str,
+    depths_cm: List[float],
+    F_nonexceed: List[float],
+    k: Optional[float],
+    lam: Optional[float],
+    outdir: Path = PLOTS_DIR
+):
+    """
+    Create and save a plot showing:
+    - the RP-derived empirical points
+    - the fitted Weibull curve (if fit was successful)
+    """
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    xs_raw = np.asarray(depths_cm, dtype=float)
+    Fs_raw = np.asarray(F_nonexceed, dtype=float)
+    mask_pts = np.isfinite(xs_raw) & (xs_raw > 0) & np.isfinite(Fs_raw) & (Fs_raw >= 0) & (Fs_raw <= 1)
+    xs = xs_raw[mask_pts]
+    Fs = Fs_raw[mask_pts]
+
+    plt.figure(figsize=(7.2, 5.0))
+    if xs.size:
+        plt.scatter(xs, Fs, label="Empirical (RP-derived)", zorder=3)
+
+    if (k is not None) and (lam is not None) and (lam > 0):
+        if xs.size:
+            xmin = max(1e-3, float(xs.min()) * 0.6)
+            xmax = max(10.0,  float(xs.max()) * 1.4)
+        else:
+            xmin, xmax = 1e-3, 100.0
+        xgrid = np.geomspace(xmin, xmax, 400)
+        Fhat = 1.0 - np.exp(- (xgrid/lam)**k)
+        plt.plot(xgrid, Fhat, linewidth=2, label=f"Weibull fit (k={k:.3g}, λ={lam:.3g})")
+
+    can_use_log = xs.size > 0 or ((k is not None) and (lam is not None) and (lam > 0))
+    if can_use_log:
+        plt.xscale("log")
+        plt.xlabel("Flood depth (cm)  [log scale]")
+    else:
+        plt.xlabel("Flood depth (cm)")
+        plt.text(
+            0.5, 0.5,
+            "No positive depths available for log scale",
+            ha="center", va="center",
+            transform=plt.gca().transAxes,
+            fontsize=9
+        )
+
+    plt.ylabel("Non-exceedance probability  F(depth ≤ x)")
+    plt.grid(True, which="both", ls=":", alpha=0.6)
+    plt.legend(loc="lower right")
+    plt.title(f"Weibull CDF vs empirical — {seg_name}")
+
+    outpath = outdir / f"{_slug(seg_name)}.png"
+    plt.tight_layout()
+    plt.savefig(outpath, dpi=160)
+    plt.close()
+    return str(outpath)
+
+
+# =============================================================================
+# 10) MAIN PIPELINE FUNCTIONS
+#     These are helpers for the main() function to:
+#     - find the KML files
+#     - pick the correct rail linestring
+#     - choose an appropriate sampling spacing for each segment
+# =============================================================================
+def resolve_kml_path(filename: str) -> str:
+    """Find a KML file either in KML_DIR or the fallback directory."""
+    p = os.path.join(KML_DIR, filename)
+    if os.path.isfile(p):
+        return p
+    p2 = os.path.join(FALLBACK_KML_DIR, filename)
+    if os.path.isfile(p2):
+        return p2
+    raise FileNotFoundError(f"KML not found: {filename} (looked in KML_DIR and /mnt/data)")
+
+def choose_longest_linestring(lines: List[LineString]) -> LineString:
+    """If a KML contains multiple lines, we use the longest one as the rail alignment."""
+    if not lines:
+        raise RuntimeError("No LineStrings found in path KML.")
+    return max(lines, key=lambda ls: ls.length)
+
+def auto_spacing_for_segment(seg_ll: LineString) -> float:
+    """Pick a sensible densification spacing based on segment length."""
+    approx_m = seg_ll.length * 111_000.0
+    return max(MIN_SPACING_M, min(DEFAULT_SPACING_M, max(1000.0, approx_m/10.0)))
+
+
+# =============================================================================
+# 11) MAIN()
+#     Overall flow:
+#     1) load station points from the station KML
+#     2) resolve which TIFF files exist for each return period
+#     3) for each path:
+#         - load rail line
+#         - snap each station onto the line
+#         - make a segment between each pair of stations
+#         - densify the segment into points
+#         - sample each return period raster and store max depth
+#     4) compute exceedance / non-exceedance probabilities per RP
+#     5) per segment: fit Weibull, compute failure probability, save plot
+#     6) save a JSON summary file
+# =============================================================================
+def main():
+    # 1) Load station coordinates (points) from stations KML
+    stations_kml_path = os.path.join(KML_DIR, STATIONS_KML_BASENAME)
+    if not os.path.isfile(stations_kml_path):
+        alt = os.path.join(FALLBACK_KML_DIR, STATIONS_KML_BASENAME)
+        if os.path.isfile(alt):
+            stations_kml_path = alt
+        else:
+            raise FileNotFoundError(f"Stations KML not found: {stations_kml_path}")
+
+    station_lookup = build_station_lookup(stations_kml_path)
+
+    # 2) Resolve TIFF file paths (try exact name first, otherwise try searching the folder)
+    tiffs_by_rp: Dict[int, str] = {}
+    for rp, p in TIFF_FILES.items():
+        if os.path.isfile(p):
+            tiffs_by_rp[rp] = p
+        else:
+            candidates = glob.glob(os.path.join(TIFF_DIR, f"**/*rp{rp}*.tif"), recursive=True)
+            tiffs_by_rp[rp] = (max(candidates, key=os.path.getsize) if candidates else None)
+
+    # 3) Build segments and sample flood depths
+    records: List[Dict] = []
+
+    for path_def in PATH_DEFS:
+        path_id = path_def["path_id"]
+        path_kml = resolve_kml_path(path_def["kml"])
+        stations_in_order = path_def["stations"]
+
+        lines = read_linestrings_from_kml(path_kml)
+        path_ll = choose_longest_linestring(lines)
+        Lutm = reproject_line_to_utm(path_ll, UTM_EPSG)
+
+        # Snap each station to the rail alignment
+        snapped_list: List[Dict] = []
+        for name in stations_in_order:
+            matched_name, (lat, lon) = find_station_latlon(name, station_lookup)
+            info = snap_to_path(lat, lon, path_ll, UTM_EPSG)
+            snapped_list.append({
+                "name": matched_name,
+                "s_m": info["s_m"],
+                "offset_m": info["offset_m"],
+                "snapped_ll": info["snapped_ll"],
+            })
+
+        # Build segments between consecutive stations and sample rasters
+        wgs84 = CRS.from_epsg(4326)
+        utm = CRS.from_epsg(UTM_EPSG)
+        to_wgs = Transformer.from_crs(utm, wgs84, always_xy=True)
+
+        for a, b in zip(snapped_list[:-1], snapped_list[1:]):
+            a_name, b_name = a["name"], b["name"]
+            seg_name = f"{path_id} :: {a_name} -> {b_name}"
+
+            # Cut out the part of the rail line between station A and station B
+            sub_utm = substring_line(Lutm, a["s_m"], b["s_m"])
+            sub_ll_coords = [to_wgs.transform(x, y) for (x, y) in sub_utm.coords]  # (lon, lat)
+            seg_ll = LineString(sub_ll_coords)
+
+            # Densify into points along the segment to sample flood rasters
+            spacing_m = auto_spacing_for_segment(seg_ll)
+            pts = densify_linestring_wgs84(seg_ll, spacing_m=spacing_m, utm_epsg=UTM_EPSG)
+
+            # For each return period TIFF, find the maximum flood depth along this segment
+            for rp in RETURN_PERIODS:
+                tiff_path = tiffs_by_rp.get(rp)
+                if not tiff_path:
+                    max_val = None
+                else:
+                    try:
+                        max_val = max_depth_along_points_for_tiff(tiff_path, pts)
+                    except FileNotFoundError:
+                        max_val = None
+
+                records.append({
+                    "path_id": path_id,
+                    "segment": seg_name,
+                    "a_station": a_name,
+                    "b_station": b_name,
+                    "return_period": rp,
+                    "max_depth_value": max_val,
+                })
+
+    # 4) Convert results to a table and compute basic probabilities
+    df = pd.DataFrame.from_records(records).sort_values(["segment", "return_period"]).reset_index(drop=True)
+
+    df["exceed_prob"]    = 1.0 / df["return_period"].astype(float)
+    df["nonexceed_prob"] = 1.0 - df["exceed_prob"]
+
+    df["rail_height_cm"]   = RAIL_HEIGHT_CM
+    df["fails_at_this_RP"] = df["max_depth_value"].astype(float) >= RAIL_HEIGHT_CM
+    df["p_fail_this_RP"]   = np.where(df["fails_at_this_RP"], df["exceed_prob"], 0.0)
+    df["p_pass_this_RP"]   = 1.0 - df["p_fail_this_RP"]
+
+    # 5) For each segment: fit Weibull, compute probabilities at rail height, and plot
+    df_valid = df.dropna(subset=["max_depth_value"]).copy()
+
+    per_segment = {}
+    PLOTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    for seg, g in df_valid.groupby("segment"):
+        g = g.sort_values("return_period")
+
+        RPs    = g["return_period"].astype(int).to_list()
+        depths = g["max_depth_value"].astype(float).to_list()
+        F      = g["nonexceed_prob"].astype(float).to_list()
+
+        wb_k, wb_lam, wb_r2 = _fit_weibull_from_points(depths, F)
+
+        # Weibull-based annual failure probability at the rail height threshold
+        if wb_k is not None and wb_lam is not None:
+            F_at_rail = _weibull_nonexceed(RAIL_HEIGHT_CM, wb_k, wb_lam)
+            p_fail_weibull = 1.0 - F_at_rail
+            p_success_weibull = F_at_rail
+        else:
+            p_fail_weibull = None
+            p_success_weibull = None
+
+        # Simple "trigger RP" method: first return period where depth exceeds rail height
+        mask_fail = g["max_depth_value"].astype(float) >= RAIL_HEIGHT_CM
+        if mask_fail.any():
+            trigger_rp = int(g.loc[mask_fail, "return_period"].iloc[0])
+            p_fail_annual    = 1.0 / float(trigger_rp)
+            p_success_annual = 1.0 - p_fail_annual
+        else:
+            trigger_rp = None
+            p_fail_annual = 0.0
+            p_success_annual = 1.0
+
+        _plot_weibull_for_segment(seg, depths, F, wb_k, wb_lam, PLOTS_DIR)
+
+        per_segment[seg] = {
+            "return_periods":    RPs,
+            "depths":            depths,
+            "nonexceed_probs":   F,
+            "exceed_probs":      [1.0 / rp for rp in RPs],
+            "rail_height_cm":    RAIL_HEIGHT_CM,
+            "trigger_rp":        trigger_rp,
+            "p_fail_annual":     p_fail_annual,
+            "p_success_annual":  p_success_annual,
+            "weibull_k":         wb_k,
+            "weibull_lambda_cm": wb_lam,
+            "weibull_r2":        wb_r2,
+            "p_fail_weibull":    p_fail_weibull,
+            "p_success_weibull": p_success_weibull,
+            "weibull_plot":      str((PLOTS_DIR / f"{_slug(seg)}.png").as_posix())
+        }
+
+    # 6) Save outputs: a JSON file containing per-segment depth/probability lists and Weibull fits
+    lists_json = "rail_depth_prob_lists_(13).json"
+    with open(lists_json, "w", encoding="utf-8") as f:
+        json.dump(per_segment, f, indent=2)
+    print(f"Saved: {lists_json}")
+
+
+# =============================================================================
+# 12) SCRIPT ENTRY POINT
+#     This makes the file runnable directly:
+#     python your_script.py
+# =============================================================================
+if __name__ == "__main__":
+    main()
+
